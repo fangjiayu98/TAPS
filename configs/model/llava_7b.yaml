@@ -1,0 +1,15 @@
+# LLaVA-1.5-7B Configuration
+# Primary base model for experiments
+
+_base_: ../base.yaml
+
+model:
+  base_model_name: "liuhaotian/llava-v1.5-7b"
+  hidden_dim: 4096
+  num_heads: 32
+  num_layers: 32
+  num_visual_tokens: 576
+
+tcp:
+  r_min: 64
+  r_max: 192

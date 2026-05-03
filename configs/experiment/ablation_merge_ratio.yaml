@@ -1,0 +1,34 @@
+# Ablation Study: Merge Ratio
+# Determines optimal Keep/Merge/Prune ratio
+# Ablation 3 from Section 4.3
+
+_base_: ../base.yaml
+
+# Fixed compression ratio: 77.8%
+total_compression: 0.778
+
+ablation_configs:
+  merge_0:
+    keep_ratio: 0.222
+    merge_ratio: 0.0
+    prune_ratio: 0.778
+
+  merge_10:
+    keep_ratio: 0.222
+    merge_ratio: 0.1
+    prune_ratio: 0.678
+
+  merge_20:
+    keep_ratio: 0.222
+    merge_ratio: 0.2
+    prune_ratio: 0.578
+
+  merge_30:
+    keep_ratio: 0.222
+    merge_ratio: 0.3
+    prune_ratio: 0.478
+
+  merge_40:
+    keep_ratio: 0.222
+    merge_ratio: 0.4
+    prune_ratio: 0.378

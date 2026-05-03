@@ -1,0 +1,15 @@
+# LLaVA-1.5-13B Configuration
+# For scale generalization experiments
+
+_base_: ../base.yaml
+
+model:
+  base_model_name: "liuhaotian/llava-v1.5-13b"
+  hidden_dim: 5120
+  num_heads: 40
+  num_layers: 40
+  num_visual_tokens: 576
+
+tcp:
+  r_min: 64
+  r_max: 192

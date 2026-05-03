@@ -1,0 +1,34 @@
+# Ablation Study: TCP Design Choices
+# Validates the Task Complexity Predictor design
+# Ablation 2 from Section 4.3
+
+_base_: ../base.yaml
+
+ablation_configs:
+  no_tcp:
+    description: "Fixed budget, no task awareness"
+    tcp: false
+    fixed_budget: 128
+
+  rule_based:
+    description: "Keyword-based rule matching"
+    tcp: true
+    tcp_type: "rule_based"
+
+  mlp_1_layer:
+    description: "Single-layer MLP"
+    tcp: true
+    tcp_type: "mlp"
+    tcp_layers: 1
+
+  mlp_2_layer:
+    description: "Two-layer MLP (our choice)"
+    tcp: true
+    tcp_type: "mlp"
+    tcp_layers: 2
+
+  transformer:
+    description: "2-layer Transformer Encoder"
+    tcp: true
+    tcp_type: "transformer"
+    tcp_layers: 2

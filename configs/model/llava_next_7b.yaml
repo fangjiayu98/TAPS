@@ -1,0 +1,15 @@
+# LLaVA-NeXT-7B Configuration
+# High resolution, more visual tokens
+
+_base_: ../base.yaml
+
+model:
+  base_model_name: "liuhaotian/llava-v1.6-vicuna-7b"
+  hidden_dim: 4096
+  num_heads: 32
+  num_layers: 32
+  num_visual_tokens: 2880  # Higher resolution
+
+tcp:
+  r_min: 128
+  r_max: 576

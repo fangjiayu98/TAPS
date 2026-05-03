@@ -1,0 +1,15 @@
+# Qwen-VL-Chat Configuration
+# For cross-model generalization experiments
+
+_base_: ../base.yaml
+
+model:
+  base_model_name: "Qwen/Qwen-VL-Chat"
+  hidden_dim: 4096
+  num_heads: 32
+  num_layers: 32
+  num_visual_tokens: 256
+
+tcp:
+  r_min: 32
+  r_max: 128

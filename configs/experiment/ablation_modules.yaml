@@ -1,0 +1,62 @@
+# Ablation Study: Module Contribution Analysis
+# Validates each innovation's independent contribution
+# Ablation 1 from Section 4.3
+
+_base_: ../base.yaml
+
+# Ablation configurations
+# A: Baseline (ATP-LLaVA reproduction)
+# B: Baseline + TCP (Innovation 1)
+# C: Baseline + Deep-Guide (Innovation 2)
+# D: Baseline + PMS (Innovation 3)
+# E: Baseline + TCP + Deep-Guide
+# F: Baseline + TCP + PMS
+# G: Baseline + Deep-Guide + PMS
+# H: Full Model (all innovations)
+
+ablation_configs:
+  A_baseline:
+    tcp: false
+    deep_guide: false
+    pms: false
+
+  B_tcp_only:
+    tcp: true
+    deep_guide: false
+    pms: false
+
+  C_deep_guide_only:
+    tcp: false
+    deep_guide: true
+    pms: false
+
+  D_pms_only:
+    tcp: false
+    deep_guide: false
+    pms: true
+
+  E_tcp_deep:
+    tcp: true
+    deep_guide: true
+    pms: false
+
+  F_tcp_pms:
+    tcp: true
+    deep_guide: false
+    pms: true
+
+  G_deep_pms:
+    tcp: false
+    deep_guide: true
+    pms: true
+
+  H_full:
+    tcp: true
+    deep_guide: true
+    pms: true
+
+eval_benchmarks:
+  - gqa
+  - textvqa
+  - pope
+  - mmbench

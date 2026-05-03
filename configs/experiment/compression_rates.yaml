@@ -1,0 +1,33 @@
+# Main Experiment: Different Compression Rates
+# Experiment 1 from Section 4.3
+
+_base_: ../base.yaml
+
+# Test at multiple compression rates
+compression_configs:
+  rate_667:
+    description: "66.7% compression (retain ~192 tokens)"
+    tcp:
+      r_min: 128
+      r_max: 256
+
+  rate_778:
+    description: "77.8% compression (retain ~128 tokens)"
+    tcp:
+      r_min: 64
+      r_max: 192
+
+  rate_889:
+    description: "88.9% compression (retain ~64 tokens)"
+    tcp:
+      r_min: 32
+      r_max: 96
+
+eval_benchmarks:
+  - gqa
+  - vqav2
+  - textvqa
+  - pope
+  - mmbench
+  - mme
+  - seed

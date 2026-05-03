@@ -1,0 +1,671 @@
+# TAPS-VLM 实验复现完整指南
+
+> **用途**：本文档详细记录了 TAPS-VLM 项目中每个实验结果是由哪个脚本、以什么参数、什么流程产生的。
+> 方便在本地环境下理解和复现全部实验。
+
+---
+
+## 一、项目整体结构
+
+```
+TAPS-VLM/
+├── src/                              # 核心源代码
+│   ├── models/                       # 模型架构
+│   │   ├── taps_vlm.py              # TAPS-VLM 主框架（TAPSVLMConfig + TAPS_VLM 类）
+│   │   ├── llava_taps_integration.py # 【核心】LLaVA + TAPS 集成实现
+│   │   │                             #   - LLaVATAPSModel: 主模型类
+│   │   │                             #   - ProgressivePruner: 渐进剪枝引擎
+│   │   │                             #   - keyword_predict_complexity(): TCP 复杂度预测
+│   │   │                             #   - complexity_to_schedule(): 复杂度→token预算映射
+│   │   ├── llava_wrapper.py          # LLaVA 模型包装器（支持 7B/13B）
+│   │   └── qwen2vl_taps_integration.py  # Qwen2-VL 适配
+│   │
+│   ├── modules/                      # 三大创新模块
+│   │   ├── tcp.py                    # TCP: Task Complexity Predictor
+│   │   ├── deep_semantic_guide.py    # DSG: Deep Semantic Guide
+│   │   ├── prune_merge_synergy.py    # PMS: Prune-Merge Synergy
+│   │   ├── importance_scorer.py      # 重要性评分
+│   │   └── attention_utils.py        # 注意力计算工具
+│   │
+│   ├── train/                        # 训练模块
+│   │   ├── trainer.py                # TAPS-VLM 训练器
+│   │   ├── train_tcp.py              # TCP 模块单独训练
+│   │   ├── loss.py                   # 损失函数
+│   │   └── optimizer.py              # 优化器配置
+│   │
+│   ├── eval/                         # 评估模块
+│   │   ├── evaluator.py              # 评估器
+│   │   ├── benchmark_runner.py       # Benchmark 统一运行器
+│   │   └── metrics.py                # 评估指标
+│   │
+│   ├── data/                         # 数据处理
+│   │   ├── base_dataset.py           # VQA 数据集基类
+│   │   ├── dataset_factory.py        # 数据集工厂
+│   │   └── collator.py               # Batch collator
+│   │
+│   ├── baselines/                    # 对比方法实现
+│   │   ├── fastv.py                  # FastV (ECCV 2024)
+│   │   ├── sparse_vlm.py            # SparseVLM
+│   │   ├── prumerge.py              # PruMerge
+│   │   └── baseline_wrapper.py      # 基线适配器
+│   │
+│   └── utils/                        # 工具函数
+│       ├── logger.py / checkpoint.py / distributed.py / misc.py / visualization.py
+│
+├── configs/                          # 配置文件
+│   ├── base.yaml                     # 基础配置（剪枝层、TCP参数、DSG/PMS 开关等）
+│   └── model/
+│       ├── llava_7b.yaml
+│       └── llava_13b.yaml
+│
+├── data/                             # 评估数据集（HuggingFace 缓存）
+│   ├── pope/   textvqa/   mmbench/   gqa/   mme/   scienceqa/
+│
+├── models/                           # 预训练模型权重
+│   ├── llava-1.5-7b-hf/
+│   └── llava-1.5-13b-hf/
+│
+├── experiments/                      # 全部实验结果（JSON + 日志）
+├── paper_figures_v3/                 # 论文图表（15张，PDF+PNG）
+│
+├── 【实验脚本】（详见下文各节）
+└── requirements.txt / setup.py
+```
+
+---
+
+## 二、核心推理流程
+
+所有实验共享同一套推理管线，定义在 `src/models/llava_taps_integration.py`：
+
+```
+输入 (图片 + 问题)
+    ↓
+LLaVATAPSModel._prepare_inputs()      # 图片预处理 + tokenize
+    ↓
+LLaVATAPSModel._get_inputs_embeds()   # ViT 编码，获取 576 个视觉 token
+    ↓                                  # （可选）提取 ViT CLS-to-patch 先验
+ProgressivePruner.prefill()            # 逐层 forward：
+    │  ├─ Layer 0-17: 累积注意力信号（DSG）
+    │  ├─ Layer 18: 第一阶段剪枝（保留 ~60-98% token）
+    │  ├─ Layer 19-25: 处理压缩后序列
+    │  ├─ Layer 26: 第二阶段剪枝（保留目标 token 数）
+    │  └─ Layer 27-31: 处理最终序列
+    ↓
+ProgressivePruner.generate()           # 自回归生成答案
+    ↓
+输出 (answer text + kept_tokens 数量)
+```
+
+**不同方法的区别只在于 `schedule` 参数**（指定在哪些层保留多少 token）：
+
+| 方法 | Schedule 定义 | 剪枝层 |
+|------|--------------|--------|
+| Baseline | `{}` (空字典，不剪枝) | 无 |
+| FastV | `{2: int(576*kr)}` | L2 |
+| SparseVLM | `{4: early, 12: mid, 20: final}` | L4, L12, L20 |
+| PyramidDrop | `{8: l8, 16: l16, 24: l24}` | L8, L16, L24 |
+| TAPS Fixed | `{18: stage1, 26: final}` | L18, L26 |
+| TAPS Adaptive | `complexity_to_schedule(c, ...)` | L18, L26（token 数由 TCP 动态决定） |
+
+---
+
+## 三、实验结果与对应脚本——逐项说明
+
+---
+
+### 实验 1：主实验——6 Benchmark 全面对比（报告第二章）
+
+**结果文件**：`experiments/fixed_v5/main_results.json`
+
+**运行脚本**：`run_complete_experiments.py`
+
+**运行命令**：
+```bash
+python run_complete_experiments.py --phase main
+```
+
+**实验内容**：
+- 模型：LLaVA-1.5-7B-HF
+- 6 个 Benchmark：POPE (9,000)、TextVQA (5,000)、MMBench (4,329)、GQA (12,578)、MME (2,374)、ScienceQA (2,017)
+- 6 种方法：Baseline / FastV / SparseVLM / PyramidDrop / TAPS Fixed / TAPS Adaptive
+- 压缩率：Keep Ratio = 0.50（576 → 288 tokens）
+- 解码策略：Greedy decoding
+
+**脚本内部逻辑**（`run_main_comparison()` 函数，约第 403-464 行）：
+1. 遍历 6 种方法 × 6 个 Benchmark
+2. 对每个方法用对应的 `schedule_fn` 生成剪枝计划
+3. 调用 `generate_with_schedule()` 逐样本推理
+4. 用 `check_answer()` 判定正确性（不同 benchmark 用不同评判逻辑）
+5. 计算准确率，增量保存到 `main_results.json`
+
+**关键结果**：
+
+| 方法 | POPE | TextVQA | MMBench | GQA | MME | ScienceQA | AVG |
+|------|------|---------|---------|-----|-----|-----------|-----|
+| Baseline | 83.73 | 62.42 | 71.61 | 64.22 | 78.31 | 65.64 | 70.99 |
+| TAPS Fixed | 83.79 | 61.10 | 71.45 | 64.07 | 78.39 | 65.79 | 70.77 |
+| TAPS Adaptive | 83.79 | 60.66 | 71.49 | 64.18 | 78.35 | 65.84 | 70.72 |
+
+---
+
+### 实验 2：消融实验——TCP / DSG / PMS 模块贡献（报告第九章）
+
+**结果文件**：`experiments/fixed_v5/ablation_results.json`
+
+**运行脚本**：`run_complete_experiments.py`
+
+**运行命令**：
+```bash
+python run_complete_experiments.py --phase ablation
+```
+
+**实验内容**：
+- 在 KR=0.25 和 KR=0.50 两个压缩率下
+- 5 种消融配置：
+  - `full_taps`：TCP + DSG + PMS（完整 TAPS）
+  - `no_tcp`：去掉 TCP（使用固定 budget）
+  - `no_dsg`：去掉 DSG（使用单层注意力，无 ViT 先验）
+  - `no_pms`：去掉 PMS（纯剪枝，无上下文蒸馏/融合）
+  - `baseline_prune`：无任何创新模块
+- Benchmark：POPE、TextVQA、MMBench、GQA（各取前 2,000 样本）
+
+**脚本内部逻辑**（`run_ablation()` 函数，约第 471-646 行）：
+1. 对每种配置，通过 `use_context_distill` / `use_accumulated_importance` / `use_vit_prior` / `enable_selective_merge` 参数控制开关
+2. 调用同一个 `generate_with_schedule()` 函数，只改变特征开关
+3. 独立计算每个配置在各 benchmark 上的准确率
+
+---
+
+### 实验 3：效率分析——延迟、显存、加速比（报告第八章）
+
+**结果文件**：`experiments/fixed_v5/efficiency_results.json`
+
+**运行脚本**：有两个版本
+
+1. **主版本**：`run_complete_experiments.py --phase efficiency`
+   - `run_efficiency()` 函数（约第 653-738 行）
+   - 使用 POPE 前 100 个样本
+   - 5 次 warmup + 30 次实际测量
+   - 记录 wall-clock 延迟（ms）和峰值 GPU 显存（GB）
+
+2. **独立版本**：`measure_latency.py`
+   ```bash
+   python measure_latency.py --num_samples 200 --num_warmup 20
+   ```
+   - 更精细的效率测量
+   - 额外计算 Layer-Token Product（FLOPs 代理指标）
+   - 5 种方法：baseline / fastv / sparsevlm / pyramiddrop / taps_fixed / taps_adaptive
+
+**关键结果**：
+
+| 方法 | 平均延迟 (ms) | 加速比 | 峰值显存 (GB) |
+|------|-------------|--------|-------------|
+| Baseline | 220.96 | 1.00× | 13.57 |
+| TAPS Fixed | 203.74 | 1.08× | 13.48 |
+| TAPS Adaptive | 150.19 | 1.47× | 13.47 |
+
+---
+
+### 实验 4：压缩率-性能曲线（报告第六章）
+
+**结果文件**：`experiments/final_v4/compression_curves.json`
+
+**运行脚本**：`run_complete_experiments.py`
+
+**运行命令**：
+```bash
+python run_complete_experiments.py   # 包含在完整流程中（Experiment 4）
+```
+
+**实验内容**（`run_compression_curves()` 函数，约第 745-804 行）：
+- 7 个 Keep Ratio：0.20 / 0.30 / 0.40 / 0.50 / 0.60 / 0.70 / 0.80
+- 3 个方法：TAPS Fixed / TAPS Adaptive / PyramidDrop
+- 3 个 Benchmark：POPE / TextVQA / MMBench
+- 每个 benchmark 取前 1,000 个样本
+
+---
+
+### 实验 5：层位置准确率分析（报告第四章）
+
+**结果文件**：
+- 层位置准确率：`experiments/final_v4/layer_position_results.json`
+- 注意力熵逐层统计（4.1 节表格）：`experiments/p0/entropy/attention_entropy.json`
+
+**运行脚本**：`run_complete_experiments.py`
+
+**运行命令**：
+```bash
+python run_complete_experiments.py   # 包含在完整流程中（Experiment 5）
+```
+
+**实验内容**（`run_layer_ablation()` 函数，约第 811-870 行）：
+- 9 种层位置配置：
+  - 单层剪枝：L2 / L4 / L8 / L12 / L16 / L18 / L22 / L26
+  - 双层剪枝：L18+L26（TAPS 默认）
+- Keep Ratio = 0.50
+- 3 个 Benchmark：POPE / TextVQA / MMBench
+- 每个 benchmark 取前 1,000 个样本
+
+**注意**：报告第四章 4.1 节的"注意力熵详细数据"表格（按层范围的均值和标准差）来自 `experiments/p0/entropy/attention_entropy.json`，这是 `run_attention_entropy_analysis.py` 的早期运行产出，格式为每层的 {mean, std, n}。
+
+**核心发现**：L18 是最优剪枝点，L2（FastV 位置）准确率最低。
+
+---
+
+### 实验 6：注意力动态分析——4 指标逐层演化（报告第三章）
+
+**结果文件**：`experiments/attention_entropy/attention_entropy_results.json`
+
+**运行脚本**：`run_attention_entropy_analysis.py`
+
+**运行命令**：
+```bash
+python run_attention_entropy_analysis.py --num_samples 100 --batch_size 1
+```
+
+**实验内容**（1,137 行独立脚本）：
+- 模型：LLaVA-1.5-7B-HF，开启 `output_attentions=True`
+- 100 个 POPE 样本
+- 对全部 32 层计算 4 个指标：
+  1. **注意力熵** (Attention Entropy)：`H = -sum(p * log(p))`
+  2. **Top-10% 注意力质量** (Top-10% Attention Mass)
+  3. **Gini 系数**：注意力分布不均匀度
+  4. **隐藏状态余弦相似度**：相邻层间表示的稳定性
+- 使用 attention hook 机制提取每层的 text-to-visual 注意力矩阵
+- 需要 ~24GB GPU 显存
+
+---
+
+### 实验 7：公平层位置对比实验（报告第五章）
+
+**结果文件**：`experiments/fair_layer_comparison_full/fair_comparison_results.json`
+
+**运行脚本**：`run_fair_layer_comparison.py`
+
+**运行命令**：
+```bash
+python run_fair_layer_comparison.py
+# 或指定 benchmark 和样本数：
+python run_fair_layer_comparison.py --benchmarks pope textvqa mmbench gqa --max_samples 200
+```
+
+**实验内容**（480 行独立脚本）：
+- 核心思想：所有方法统一对齐到 L18 层剪枝，仅改变 token 选择策略
+- 7 种配置：
+  1. `Random@L18`：随机选择 token
+  2. `FastV@L18`：单层注意力选择（FastV 逻辑移到 L18）
+  3. `PyramidDrop@L10/L18`：渐进剪枝（对齐到 L10+L18）
+  4. `TAPS@L18(full)`：完整 TAPS（累积重要性 + ViT 先验 + 上下文蒸馏 + 融合）
+  5. `FastV@L2`（原版对照）：FastV 原始设计
+  6. `PyramidDrop@L8/16/24`（原版对照）：PyramidDrop 原始设计
+- 4 个 Benchmark：POPE / TextVQA / MMBench / GQA（全量样本）
+- 该脚本从 `run_complete_experiments.py` 中导入数据集加载和评估函数
+
+**核心论据**：FastV 从 L2→L18，准确率从 34.44%→70.47%（+36pp），证明层位置是决定性因素。
+
+---
+
+### 实验 8：多压缩率对比（报告第十章）
+
+**结果文件**：`experiments/multi_ratio/multi_ratio_results.json`
+
+**运行脚本**：`run_multi_ratio.py`
+
+**运行命令**：
+```bash
+HF_DATASETS_OFFLINE=1 python run_multi_ratio.py --ratios 0.35 0.50 0.65
+# 或跳过已完成的比率：
+HF_DATASETS_OFFLINE=1 python run_multi_ratio.py --skip_ratios 0.50
+# 指定 benchmark：
+HF_DATASETS_OFFLINE=1 python run_multi_ratio.py --benchmarks pope textvqa mmbench gqa mme scienceqa
+```
+
+**实验内容**：
+- 3 个 Keep Ratio：0.35 / 0.50 / 0.65
+- 5 种方法：Baseline / FastV / SparseVLM / PyramidDrop / TAPS Fixed + TAPS Adaptive
+- 6 个 Benchmark
+- 该脚本定义了所有方法的 `schedule` 生成函数，是其他脚本的公共依赖
+
+---
+
+### 实验 9：Bootstrap 统计显著性分析（报告第十三章）
+
+**结果文件**：`experiments/fixed_v5/bootstrap_ci/bootstrap_ci_results.json`
+
+**运行脚本**：`compute_bootstrap_ci.py`
+
+**运行命令**：
+```bash
+# 第一步：运行评估，保存逐样本预测结果
+python compute_bootstrap_ci.py --run_eval --benchmarks pope textvqa mmbench gqa
+
+# 第二步：从预测结果计算 Bootstrap 置信区间
+python compute_bootstrap_ci.py --compute_ci --n_bootstrap 10000
+
+# 或一步到位：
+python compute_bootstrap_ci.py --run_eval --compute_ci
+```
+
+**实验内容**：
+- 4 种方法：Baseline / PyramidDrop / TAPS Fixed / TAPS Adaptive
+- 4 个 Benchmark：POPE / TextVQA / MMBench / GQA
+- Keep Ratio = 0.50
+- 10,000 次 Bootstrap 重采样
+- 计算 95% 置信区间和 p-value
+- 先保存每个样本的预测结果（`per_sample_predictions.json`），再计算统计量
+- 该脚本从 `run_multi_ratio.py` 导入评估函数
+
+**关键结果**：POPE 上 TAPS 显著优于 Baseline（p=0.003）。
+
+---
+
+### 实验 10：跨模型泛化验证——7B vs 13B（报告第十二章）
+
+**结果文件**：`experiments/p0/13b/eval_13b.json`
+
+**运行脚本**：`run_cross_model.py`
+
+**运行命令**：
+```bash
+python run_cross_model.py
+```
+
+**实验内容**：
+- 模型：LLaVA-1.5-13B（40 层 LLaMA）
+- 剪枝层按比例缩放：
+  - 7B (32层): [18, 26] → 13B (40层): [22, 32]
+  - 比例保持一致：56% 和 81% 深度
+- 其他方法同样按比例缩放：
+  - FastV: L2（不变）
+  - PyramidDrop: [8,16,24] → [10,20,30]
+  - SparseVLM: [2,6,15] → [2,8,19]
+- 5 个 Benchmark：POPE / TextVQA / MMBench / ScienceQA / MME
+- 3 种方法：Baseline / TAPS-VLM / FastV
+
+**关键结果**：13B 上 TAPS 损失仅 0.32pp（与 7B 的 0.22pp 同量级）。
+
+---
+
+### 实验 11：TCP 自适应 Token 分配分析（报告第十一章）
+
+**结果文件**：`experiments/fixed_v5/main_results.json`（与主实验共用）
+
+**运行脚本**：`run_complete_experiments.py`
+
+**数据来源**：
+- 从主实验的 TAPS Adaptive 结果中提取每个 benchmark 的平均 token 数
+- TCP 模块（`keyword_predict_complexity()`）根据问题关键词预测复杂度
+- `complexity_to_schedule()` 将复杂度映射为 token 预算
+
+**TCP 分配结果**：
+
+| Benchmark | 任务类型 | 保留 Token 数 | 节省率 |
+|-----------|---------|-------------|--------|
+| POPE | Yes/No | 166 | 71% |
+| MME | 感知-推理 | 189 | 67% |
+| GQA | 组合式 VQA | 230 | 60% |
+| TextVQA | OCR | 254 | 56% |
+| MMBench | 多选推理 | 260 | 55% |
+| ScienceQA | 科学推理 | 263 | 54% |
+
+---
+
+## 四、图表生成
+
+### 论文图表（15 张 CVPR/NeurIPS 风格）
+
+**输出目录**：`paper_figures_v3/`
+
+**运行脚本**：`generate_paper_figures.py`
+
+**运行命令**：
+```bash
+python generate_paper_figures.py
+```
+
+**说明**：
+- 该脚本从各 `experiments/*/` 目录读取 JSON 结果文件
+- 使用 Matplotlib 生成 PDF + PNG 双格式，300 DPI
+- 全部 15 张图的对应关系：
+
+| 图号 | 文件名 | 内容 | 数据来源 |
+|------|--------|------|---------|
+| Fig.1 | `fig01_radar.png` | 6-Benchmark 雷达图 | `fixed_v5/main_results.json` |
+| Fig.2 | `fig02_attention_dynamics.png` | 注意力动态 4 面板 | `attention_entropy/attention_entropy_results.json` |
+| Fig.3 | `fig03_layer_accuracy_curves.png` | 层位置准确率曲线 | `final_v4/layer_position_results.json` |
+| Fig.4 | `fig04_fair_heatmap.png` | 公平对比热力图 | `fair_layer_comparison_full/fair_comparison_results.json` |
+| Fig.5 | `fig05_compression_curves.png` | 压缩率-性能曲线 | `final_v4/compression_curves.json` |
+| Fig.6 | `fig06_lollipop.png` | 性能损失棒棒糖图 | `fixed_v5/main_results.json` |
+| Fig.7 | `fig07_bubble.png` | 效率气泡图 | `fixed_v5/efficiency_results.json` |
+| Fig.8 | `fig08_ablation_heatmap.png` | 消融热力图 | `fixed_v5/ablation_results.json` |
+| Fig.9 | `fig09_multiratio_curves.png` | 多压缩率折线图 | `multi_ratio/multi_ratio_results.json` |
+| Fig.10 | `fig10_tcp_waterfall.png` | TCP 瀑布图 | `fixed_v5/main_results.json` |
+| Fig.11 | `fig11_crossmodel_bars.png` | 7B vs 13B 柱状图 | `p0/13b/eval_13b.json` |
+| Fig.12 | `fig12_bootstrap_bars.png` | Bootstrap 置信区间 | `fixed_v5/bootstrap_ci/bootstrap_ci_results.json` |
+| Fig.13 | `fig13_benchmark_heatmap.png` | 方法×Benchmark 矩阵 | `fixed_v5/main_results.json` |
+| Fig.14 | `fig14_pareto_curves.png` | Pareto 前沿曲线 | `final_v4/compression_curves.json` |
+| Fig.15 | `fig15_advantage_lollipop.png` | TAPS 优势棒棒糖图 | `fixed_v5/main_results.json` |
+
+---
+
+## 五、脚本依赖关系
+
+```
+run_complete_experiments.py  （顶层编排器）
+├── 自身实现: 数据加载、评估判定、schedule 生成、5 个实验函数
+├── 依赖: src/models/llava_taps_integration.py
+└── 产出: experiments/final_v4/ 和 experiments/fixed_v5/
+
+run_multi_ratio.py  （多压缩率评估）
+├── 自身实现: schedule 生成函数（fastv/sparsevlm/pyramiddrop/taps）
+├── 依赖: src/models/llava_taps_integration.py
+├── 被依赖: compute_bootstrap_ci.py, measure_latency.py, run_fair_layer_comparison.py
+└── 产出: experiments/multi_ratio/
+
+run_fair_layer_comparison.py  （公平层位置对比）
+├── 从 run_complete_experiments.py 导入: load_benchmark, check_answer 等
+├── 自身实现: fastv_at_l18, pyramiddrop_at_l10_l18, random_at_l18 等
+└── 产出: experiments/fair_layer_comparison_full/
+
+run_attention_entropy_analysis.py  （注意力动态分析）
+├── 完全独立，不依赖其他实验脚本
+├── 直接使用 transformers 库加载 LLaVA 模型
+└── 产出: experiments/attention_entropy/
+
+compute_bootstrap_ci.py  （统计显著性分析）
+├── 从 run_multi_ratio.py 导入: load_benchmark, generate_with_schedule 等
+└── 产出: experiments/fixed_v5/bootstrap_ci/ 或 experiments/a_conference_supplement/bootstrap_ci/
+
+run_cross_model.py  （跨模型 13B 验证）
+├── 从 run_multi_ratio.py 导入: load_benchmark, check_answer 等
+├── 自身实现: 40 层模型的 schedule 缩放函数
+└── 产出: experiments/p0/13b/
+
+measure_latency.py  （效率测量）
+├── 从 run_multi_ratio.py 导入: 各方法 schedule 函数
+└── 产出: experiments/fixed_v5/efficiency_results.json
+
+generate_paper_figures.py  （图表生成）
+├── 从各 experiments/*/ 读取 JSON 结果
+├── 纯可视化，不执行推理
+└── 产出: paper_figures_v3/
+```
+
+---
+
+## 六、完整复现步骤
+
+### 6.1 环境准备
+
+```bash
+pip install -r requirements.txt
+# 主要依赖: torch, transformers, datasets, Pillow, matplotlib, scipy, numpy, tqdm
+```
+
+### 6.2 模型准备
+
+模型路径在脚本中硬编码为：
+- 7B: `./models/llava-hf/llava-1.5-7b-hf` 或 `/root/autodl-tmp/models/llava-1.5-7b-hf`
+- 13B: `./models/llava-hf/llava-1.5-13b-hf`
+
+### 6.3 数据集准备
+
+数据集通过 HuggingFace `datasets` 库加载，首次运行会自动下载到 `./data/` 目录：
+- POPE: `lmms-lab/POPE`
+- TextVQA: `lmms-lab/textvqa`
+- MMBench: `lmms-lab/MMBench`
+- GQA: `lmms-lab/GQA`
+- MME: `lmms-lab/MME`
+- ScienceQA: `derek-thomas/ScienceQA`
+
+离线模式下需设置环境变量：
+```bash
+export HF_DATASETS_OFFLINE=1
+export HF_HUB_OFFLINE=1
+```
+
+### 6.4 按实验顺序执行
+
+```bash
+# ============================================
+# 1. 注意力动态分析（独立，无前置依赖）
+# ============================================
+python run_attention_entropy_analysis.py --num_samples 100
+
+# ============================================
+# 2. 主实验 + 消融 + 效率 + 压缩曲线 + 层位置（一次性）
+# ============================================
+python run_complete_experiments.py
+
+# 或分阶段执行：
+python run_complete_experiments.py --phase main        # 主实验
+python run_complete_experiments.py --phase ablation     # 消融
+python run_complete_experiments.py --phase efficiency   # 效率
+
+# ============================================
+# 3. 多压缩率对比
+# ============================================
+python run_multi_ratio.py --ratios 0.35 0.50 0.65
+
+# ============================================
+# 4. 公平层位置对比
+# ============================================
+python run_fair_layer_comparison.py
+
+# ============================================
+# 5. Bootstrap 置信区间
+# ============================================
+python compute_bootstrap_ci.py --run_eval --compute_ci
+
+# ============================================
+# 6. 13B 跨模型验证
+# ============================================
+python run_cross_model.py
+
+# ============================================
+# 7. 独立效率测量（可选）
+# ============================================
+python measure_latency.py
+
+# ============================================
+# 8. 生成全部论文图表
+# ============================================
+python generate_paper_figures.py
+```
+
+---
+
+## 七、实验数据文件完整索引
+
+| 实验内容 | 结果文件路径 | 产生脚本 | 样本量 |
+|---------|------------|---------|--------|
+| 主实验（6方法×6benchmark） | `experiments/fixed_v5/main_results.json` | `run_complete_experiments.py --phase main` | 35,298/组 |
+| 消融实验（5配置×4benchmark×2KR） | `experiments/fixed_v5/ablation_results.json` | `run_complete_experiments.py --phase ablation` | 2,000/组 |
+| 效率分析（延迟、显存） | `experiments/fixed_v5/efficiency_results.json` | `run_complete_experiments.py --phase efficiency` 或 `measure_latency.py` | 100/方法 |
+| 层位置分析（8层×3benchmark） | `experiments/final_v4/layer_position_results.json` | `run_complete_experiments.py`（Experiment 5） | 1,000/组 |
+| 精细压缩曲线（7KR×3方法×3benchmark） | `experiments/final_v4/compression_curves.json` | `run_complete_experiments.py`（Experiment 4） | 1,000/组 |
+| 多压缩率（5方法×3KR×6benchmark） | `experiments/multi_ratio/multi_ratio_results.json` | `run_multi_ratio.py` | 全量 |
+| 公平层位置对比（7配置×4benchmark） | `experiments/fair_layer_comparison_full/fair_comparison_results.json` | `run_fair_layer_comparison.py` | 全量 |
+| 注意力动态（32层×4指标×100样本） | `experiments/attention_entropy/attention_entropy_results.json` | `run_attention_entropy_analysis.py` | 100 |
+| 注意力熵逐层统计（报告4.1节表格） | `experiments/p0/entropy/attention_entropy.json` | `run_attention_entropy_analysis.py`（早期运行） | 100 |
+| Bootstrap 置信区间（10K重采样） | `experiments/fixed_v5/bootstrap_ci/bootstrap_ci_results.json` | `compute_bootstrap_ci.py` | 全量 |
+| 13B 跨模型（3方法×5benchmark） | `experiments/p0/13b/eval_13b.json` | `run_cross_model.py` | 50/组 |
+
+---
+
+## 八、关键代码文件索引
+
+| 文件 | 核心内容 | 重要函数/类 |
+|------|---------|-----------|
+| `src/models/llava_taps_integration.py` | 所有推理逻辑 | `LLaVATAPSModel`, `ProgressivePruner`, `keyword_predict_complexity()`, `complexity_to_schedule()` |
+| `src/modules/tcp.py` | TCP 模块 | `TaskComplexityPredictor` |
+| `src/modules/deep_semantic_guide.py` | DSG 模块 | `DeepSemanticGuide` |
+| `src/modules/prune_merge_synergy.py` | PMS 模块 | `PruneMergeSynergy` |
+| `run_complete_experiments.py` | 主实验编排 | `run_main_comparison()`, `run_ablation()`, `run_efficiency()`, `run_compression_curves()`, `run_layer_ablation()` |
+| `run_multi_ratio.py` | Schedule 定义 | `fastv_schedule()`, `sparsevlm_schedule()`, `pyramiddrop_schedule()`, `taps_schedule()`, `taps_adaptive_schedule()` |
+| `run_fair_layer_comparison.py` | 公平对比 | `fastv_at_l18()`, `random_at_l18()` |
+| `run_attention_entropy_analysis.py` | 注意力分析 | 注意力 hook + 4 指标计算 |
+| `run_cross_model.py` | 13B 验证 | `*_schedule_40L()` 系列函数 |
+| `compute_bootstrap_ci.py` | 统计检验 | `compute_bootstrap_ci()` |
+| `generate_paper_figures.py` | 图表生成 | 15 个 figure 绘制函数 |
+
+---
+
+## 九、experiments/ 目录说明
+
+`experiments/` 下有 70+ 个子目录，按重要性分三级：
+
+### 最终采用的结果（报告引用的数据来源）
+
+| 目录 | 内容 |
+|-----|------|
+| `fixed_v5/` | 主实验、消融、效率、Bootstrap CI（最终版本） |
+| `final_v4/` | 层位置分析、压缩曲线 |
+| `fair_layer_comparison_full/` | 公平层位置对比（全量样本） |
+| `attention_entropy/` | 注意力动态分析 |
+| `multi_ratio/` | 多压缩率对比 |
+| `p0/13b/` | 13B 跨模型验证 |
+
+### 中间迭代版本（调试/开发过程中的历史结果）
+
+| 目录 | 说明 |
+|-----|------|
+| `sota_eval_v*_500/` | SOTA 对比的各迭代版本（v2-v6） |
+| `ablation_actual/`, `ablation_v2/`, `ablation_v3/` | 消融实验的迭代版本 |
+| `full_7b/`, `full_7b_v2/` | 7B 完整实验的早期版本 |
+| `real_eval/`, `real_eval_v2/`, `real_eval_v3/` | 评估流程的迭代版本 |
+| `fair_layer_comparison/` | 公平对比的早期版本（非全量） |
+
+### 辅助/调试目录
+
+| 目录 | 说明 |
+|-----|------|
+| `smoke_test/`, `sanity_check/` | 冒烟测试 |
+| `qwen2vl_*/` | Qwen2-VL 模型实验 |
+| `internvl2/` | InternVL2 实验 |
+| `tcp_training/` | TCP 模块训练日志 |
+| `visualizations/`, `enhanced_visualizations/` | 可视化输出 |
+
+---
+
+## 十、总结：从脚本到报告章节的映射
+
+| 报告章节 | 实验内容 | 运行脚本 | 结果文件 |
+|---------|---------|---------|---------|
+| 第二章 | 主实验（6 方法×6 Benchmark） | `run_complete_experiments.py --phase main` | `fixed_v5/main_results.json` |
+| 第三章 | 注意力动态分析（4 指标×32 层） | `run_attention_entropy_analysis.py` | `attention_entropy/attention_entropy_results.json` |
+| 第四章 | 层位置准确率分析（8 层×3 Benchmark） | `run_complete_experiments.py`（Exp.5） | `final_v4/layer_position_results.json` |
+| 第五章 | 公平层位置对比（7 配置×4 Benchmark） | `run_fair_layer_comparison.py` | `fair_layer_comparison_full/fair_comparison_results.json` |
+| 第六章 | 压缩率-性能曲线（7 KR×3 方法×3 Benchmark） | `run_complete_experiments.py`（Exp.4） | `final_v4/compression_curves.json` |
+| 第七章 | 性能损失对比 | 同主实验 | `fixed_v5/main_results.json` |
+| 第八章 | 效率分析（延迟、显存） | `run_complete_experiments.py --phase efficiency` 或 `measure_latency.py` | `fixed_v5/efficiency_results.json` |
+| 第九章 | 消融实验（5 配置×4 Benchmark×2 KR） | `run_complete_experiments.py --phase ablation` | `fixed_v5/ablation_results.json` |
+| 第十章 | 多压缩率对比（5 方法×3 KR×6 Benchmark） | `run_multi_ratio.py` | `multi_ratio/multi_ratio_results.json` |
+| 第十一章 | TCP 自适应 Token 分配 | 同主实验 | `fixed_v5/main_results.json` |
+| 第十二章 | 跨模型 13B 验证（3 方法×5 Benchmark） | `run_cross_model.py` | `p0/13b/eval_13b.json` |
+| 第十三章 | Bootstrap 统计显著性（10K 重采样） | `compute_bootstrap_ci.py` | `fixed_v5/bootstrap_ci/bootstrap_ci_results.json` |
+| 第十四章 | 6 Benchmark 逐项详细分析（方法×Benchmark 热力图） | 数据同主实验，图表由 `generate_paper_figures.py` 生成 | `fixed_v5/main_results.json` |
+| 第十五章 | Pareto 前沿分析（Token 用量 vs 准确率） | 数据同压缩曲线实验，图表由 `generate_paper_figures.py` 生成 | `final_v4/compression_curves.json` |
+| 第十六章 | TAPS 优势量化（相对最强竞争方法的优势） | 数据同主实验，图表由 `generate_paper_figures.py` 生成 | `fixed_v5/main_results.json` |
+| 全部图表 | 15 张 CVPR 风格图表 | `generate_paper_figures.py` | `paper_figures_v3/` |

@@ -1,0 +1,101 @@
+# TAPS-VLM Base Configuration
+# ============================================================
+
+# Model
+model:
+  base_model_name: "liuhaotian/llava-v1.5-7b"
+  hidden_dim: 4096
+  num_heads: 32
+  num_layers: 32
+  num_visual_tokens: 576
+  prune_layer: 2        # Layer K for pruning
+  deep_layer: 18        # Layer D for deep attention signal
+  freeze_base_model: true
+
+# Innovation 1: Task Complexity Predictor (TCP)
+tcp:
+  enabled: true
+  intermediate_dim: 512
+  dropout: 0.1
+  r_min: 128            # Minimum retained tokens (~22% of 576)
+  r_max: 384            # Maximum retained tokens (~67% of 576)
+  temperature: 1.0
+
+# Innovation 2: Deep Semantic Guide
+deep_guide:
+  enabled: true
+  use_distillation: true  # true=Method B (distill), false=Method A (cache)
+  distill_hidden_dim: 256
+  cache_size: 100
+  min_similarity_threshold: 0.8
+
+# Innovation 3: Prune-Merge Synergy (PMS)
+pms:
+  enabled: true
+  score_dim: 64
+  threshold_hidden_dim: 128
+  min_similarity: 0.5
+  alpha: 0.5            # Weight for self-modal importance
+  default_keep_ratio: 0.22
+  default_merge_ratio: 0.15
+  use_learnable_thresholds: true
+
+# Importance Scorer
+scorer:
+  alpha: 0.5
+  use_logits: true
+  head_aggregation: "mean"   # "mean", "max", "learned"
+  normalize: true
+
+# Training
+training:
+  seed: 42
+  num_epochs: 3
+  learning_rate: 2.0e-4
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  max_grad_norm: 1.0
+  gradient_accumulation_steps: 4
+  per_device_train_batch_size: 4
+  per_device_eval_batch_size: 8
+  fp16: true
+  bf16: false
+
+  # Phase training
+  train_tcp_first: true
+  tcp_epochs: 1
+  deep_guide_epochs: 1
+  joint_epochs: 2
+
+  # Logging
+  logging_steps: 10
+  eval_steps: 500
+  save_steps: 1000
+
+# Loss weights
+loss:
+  lambda_task: 1.0
+  lambda_tcp: 0.1
+  lambda_distill: 0.05
+  lambda_compress: 0.1
+  lambda_ib: 0.01
+  target_keep_ratio: 0.22
+  tcp_margin: 0.2
+
+# Data
+data:
+  data_root: "./data"
+  train_dataset: "llava_instruct"
+  eval_datasets:
+    - gqa
+    - vqav2
+    - textvqa
+    - pope
+    - mmbench
+    - mme
+    - seed
+  num_workers: 4
+  max_length: 2048
+
+# Output
+output_dir: "./experiments"
